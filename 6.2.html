@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js 粒子交互 (文字锁定版)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Arial', sans-serif; }
+        
+        /* 层级管理 */
+        #bg-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 0; overflow: hidden; background: #000; }
+        #bg-media { width: 100%; height: 100%; object-fit: cover; position: absolute; top: 0; left: 0; }
+        #bg-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; opacity: 0; pointer-events: none; z-index: 1; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 2; }
+        
+        /* 隐藏元素 */
+        #video-container { display: none; } 
+        #file-inputs { display: none; }
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; font-size: 24px; z-index: 10; pointer-events: none; text-shadow: 0 0 10px black; text-align: center; line-height: 1.5; }
+        
+        /* UI */
+        #drawing-btn {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            padding: 12px 24px; background: rgba(160, 32, 240, 0.8); color: white;
+            border: 1px solid white; border-radius: 30px; cursor: pointer;
+            z-index: 20; font-size: 16px; transition: 0.3s;
+            display: flex; align-items: center; gap: 8px; backdrop-filter: blur(5px);
+        }
+        #drawing-btn:hover { background: rgba(160, 32, 240, 1); scale: 1.05; }
+
+        #drawing-modal { display: none; position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0, 0, 0, 0.9); z-index: 100; flex-direction: column; align-items: center; justify-content: center; }
+        .canvas-wrapper { background: #222; border: 2px solid #a020f0; border-radius: 8px; box-shadow: 0 0 30px rgba(160, 32, 240, 0.4); max-width: 95vw; max-height: 80vh; overflow: hidden; }
+        #paint-canvas { display: block; cursor: crosshair; }
+        .controls { margin-top: 20px; display: flex; gap: 15px; }
+        .btn { padding: 10px 20px; border: none; border-radius: 5px; font-size: 16px; cursor: pointer; color: white; }
+        .btn-primary { background: #a020f0; }
+        .btn-secondary { background: #555; }
+        .btn-danger { background: #d32f2f; }
+        .hint { color: #ccc; margin-bottom: 10px; font-size: 14px; }
+    </style>
+</head>
+<body>
+
+    <div id="loading">正在加载...<br>☝️ 食指 | ✌️ 剪刀手 | 👌 三指<br>文字将自动居中显示</div>
+    
+    <div id="bg-container"><div id="bg-overlay"></div></div>
+    <div id="canvas-container"></div>
+    <div id="video-container"><video id="input-video" playsinline></video></div>
+
+    <button id="drawing-btn">✏️ 绘制自定义图案</button>
+    
+    <div id="file-inputs">
+        <input type="file" id="music-upload" accept="audio/*">
+        <input type="file" id="bg-img-upload" accept="image/*">
+        <input type="file" id="bg-video-upload" accept="video/*">
+    </div>
+
+    <div id="drawing-modal">
+        <div class="hint">绘制完成后点击“生成粒子”</div>
+        <div class="canvas-wrapper"><canvas id="paint-canvas"></canvas></div>
+        <div class="controls">
+            <button class="btn btn-danger" id="clear-btn">清空</button>
+            <button class="btn btn-secondary" id="close-btn">取消</button>
+            <button class="btn btn-primary" id="generate-btn">✨ 生成粒子</button>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "@mediapipe/hands": "https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js",
+                "@mediapipe/camera_utils": "https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, particles, geometry, material;
+        let positionsOriginal = [], positionsCurrent = [], velocities = [];        
+        const particleCount = 18000; 
+
+        // 交互状态
+        let handOpenness = 1.0; 
+        let targetRotX = 0, targetRotY = 0, targetScale = 1.0; // 手势控制的目标值
+        let customShapePoints = [];
+        
+        // 状态机
+        let currentMode = 'shape'; // 'shape' 或 'text'
+        let lastGestureText = '';
+        let gestureTimer = null;
+
+        // 音频变量
+        let sound, analyser;
+        
+        const params = {
+            shape: 'heart', color: '#a020f0', pointSize: 0.12, dispersionStrength: 5.0, 
+            returnSpeed: 0.08, followSpeed: 0.1,
+            enableMusic: false, volume: 0.5, beatStrength: 1.5,
+            uploadMusic: () => document.getElementById('music-upload').click(),
+            bgDimming: 0.0,
+            uploadBgImg: () => document.getElementById('bg-img-upload').click(),
+            uploadBgVideo: () => document.getElementById('bg-video-upload').click(),
+            resetBg: () => resetBackground(),
+            text1: "ONE",
+            text2: "TWO",
+            text3: "THREE"
+        };
+
+        // --- 核心：文字转粒子算法 ---
+        function generateTextPoints(text) {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const size = 512; 
+            canvas.width = size; canvas.height = size;
+            ctx.fillStyle = 'black'; ctx.fillRect(0, 0, size, size);
+            ctx.fillStyle = 'white'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            const fontSize = text.length > 3 ? 100 : 180; 
+            ctx.font = `bold ${fontSize}px Arial`;
+            ctx.fillText(text, size / 2, size / 2);
+            const imgData = ctx.getImageData(0, 0, size, size).data;
+            const validPoints = [];
+            const step = 4; 
+            for (let y = 0; y < size; y += step) {
+                for (let x = 0; x < size; x += step) {
+                    if (imgData[(y * size + x) * 4] > 128) {
+                        // 缩小一点系数 (0.08)，保证文字不会太大超出屏幕
+                        validPoints.push({ x: (x - size / 2) * 0.08, y: -(y - size / 2) * 0.08 });
+                    }
+                }
+            }
+            return validPoints;
+        }
+
+        function morphToText(text) {
+            if (currentMode === 'text' && lastGestureText === text) return;
+            currentMode = 'text'; lastGestureText = text;
+            const textPoints = generateTextPoints(text);
+            if (textPoints.length === 0) return;
+            for (let i = 0; i < particleCount; i++) {
+                const p = textPoints[Math.floor(Math.random() * textPoints.length)];
+                positionsOriginal[i*3] = p.x + (Math.random()-0.5) * 0.2;
+                positionsOriginal[i*3+1] = p.y + (Math.random()-0.5) * 0.2;
+                positionsOriginal[i*3+2] = (Math.random() - 0.5) * 2.0; 
+            }
+        }
+
+        function revertToShape() {
+            if (currentMode === 'shape') return;
+            currentMode = 'shape'; lastGestureText = '';
+            generateShape(params.shape);
+        }
+
+        // --- 背景 & 音频 & 画板逻辑 (省略细节，保持不变) ---
+        const bgContainer = document.getElementById('bg-container');
+        const bgOverlay = document.getElementById('bg-overlay');
+        function setBackground(type, src) {
+            const oldMedia = document.getElementById('bg-media'); if (oldMedia) oldMedia.remove();
+            let element = document.createElement(type === 'image' ? 'img' : 'video');
+            if (type === 'video') { element.autoplay = true; element.loop = true; element.muted = true; element.playsInline = true; }
+            element.id = 'bg-media'; element.src = src; bgContainer.insertBefore(element, bgOverlay);
+        }
+        function resetBackground() { const oldMedia = document.getElementById('bg-media'); if (oldMedia) oldMedia.remove(); bgContainer.style.background = '#000'; params.bgDimming = 0; bgOverlay.style.opacity = 0; }
+        document.getElementById('bg-img-upload').addEventListener('change', (e) => { if(e.target.files[0]) { setBackground('image', URL.createObjectURL(e.target.files[0])); if(params.bgDimming<0.3) {params.bgDimming=0.4; bgOverlay.style.opacity=0.4;} } });
+        document.getElementById('bg-video-upload').addEventListener('change', (e) => { if(e.target.files[0]) { setBackground('video', URL.createObjectURL(e.target.files[0])); if(params.bgDimming<0.3) {params.bgDimming=0.4; bgOverlay.style.opacity=0.4;} } });
+
+        function initAudio() {
+            const listener = new THREE.AudioListener(); camera.add(listener);
+            sound = new THREE.Audio(listener); analyser = new THREE.AudioAnalyser(sound, 32);
+            const audioLoader = new THREE.AudioLoader();
+            audioLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/master/examples/sounds/376737_Skullbeatz___Bad_Cat_Maste.mp3', function(buffer) { sound.setBuffer(buffer); sound.setLoop(true); sound.setVolume(params.volume); });
+        }
+        document.getElementById('music-upload').addEventListener('change', (e) => { if(e.target.files[0]) { const reader=new FileReader(); reader.onload=(evt)=>{const ctx=THREE.AudioContext.getContext(); ctx.decodeAudioData(evt.target.result, (buf)=>{sound.setBuffer(buf); sound.setLoop(true); if(params.enableMusic) sound.play(); alert("🎵 音乐加载成功！");})}; reader.readAsArrayBuffer(e.target.files[0]); } });
+
+        const paintCanvas = document.getElementById('paint-canvas'); const ctx = paintCanvas.getContext('2d'); let isDrawing = false;
+        function resizeCanvas() { paintCanvas.width = Math.floor(window.innerWidth * 0.8); paintCanvas.height = Math.floor(window.innerHeight * 0.6); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = 10; ctx.strokeStyle = '#fff'; }
+        document.getElementById('drawing-btn').addEventListener('click', () => { document.getElementById('drawing-modal').style.display = 'flex'; resizeCanvas(); });
+        function startDrawing(e) { isDrawing = true; draw(e); }
+        function stopDrawing() { isDrawing = false; ctx.beginPath(); }
+        function draw(e) { if (!isDrawing) return; const rect = paintCanvas.getBoundingClientRect(); const clientX = e.touches ? e.touches[0].clientX : e.clientX; const clientY = e.touches ? e.touches[0].clientY : e.clientY; ctx.lineTo(clientX - rect.left, clientY - rect.top); ctx.stroke(); ctx.beginPath(); ctx.moveTo(clientX - rect.left, clientY - rect.top); }
+        paintCanvas.addEventListener('mousedown', startDrawing); paintCanvas.addEventListener('mouseup', stopDrawing); paintCanvas.addEventListener('mousemove', draw);
+        paintCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); startDrawing(e); }); paintCanvas.addEventListener('touchend', stopDrawing); paintCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); draw(e); });
+        document.getElementById('close-btn').addEventListener('click', () => { document.getElementById('drawing-modal').style.display = 'none'; });
+        document.getElementById('clear-btn').addEventListener('click', () => { ctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height); });
+        document.getElementById('generate-btn').addEventListener('click', () => { processCustomShape(); params.shape = 'custom'; createParticles(); document.getElementById('drawing-modal').style.display = 'none'; });
+        function processCustomShape() { const w=paintCanvas.width, h=paintCanvas.height, d=ctx.getImageData(0,0,w,h).data, v=[]; const s=30.0/w; for(let y=0;y<h;y+=3){for(let x=0;x<w;x+=3){if(d[(y*w+x)*4+3]>50)v.push({x:(x-w/2)*s, y:-(y-h/2)*s});}} customShapePoints=v; }
+
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000); camera.position.z = 30;
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight); renderer.setPixelRatio(window.devicePixelRatio); renderer.setClearColor(0x000000, 0); 
+            container.appendChild(renderer.domElement);
+            const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.enableZoom = false; controls.enableRotate = false;
+            initAudio(); createParticles(); createGUI(); window.addEventListener('resize', onWindowResize); animate();
+        }
+
+        function createParticles() {
+            if (particles) scene.remove(particles);
+            geometry = new THREE.BufferGeometry();
+            positionsOriginal = new Float32Array(particleCount * 3); positionsCurrent = new Float32Array(particleCount * 3); velocities = new Float32Array(particleCount * 3);
+            generateShape(params.shape);
+            for (let i = 0; i < particleCount * 3; i++) { positionsCurrent[i] = (Math.random() - 0.5) * 100; velocities[i] = 0; }
+            geometry.setAttribute('position', new THREE.BufferAttribute(positionsCurrent, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(particleCount * 3), 3));
+            material = new THREE.PointsMaterial({ size: params.pointSize, color: new THREE.Color(params.color), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.8 });
+            particles = new THREE.Points(geometry, material); scene.add(particles);
+        }
+
+        function generateShape(type) {
+             if (type === 'custom') {
+                if (customShapePoints.length === 0) { for(let i=0; i<particleCount; i++){ positionsOriginal[i*3]=(Math.random()-0.5)*10; positionsOriginal[i*3+1]=(Math.random()-0.5)*10; positionsOriginal[i*3+2]=(Math.random()-0.5)*2; } return; }
+                for (let i = 0; i < particleCount; i++) { const p = customShapePoints[Math.floor(Math.random() * customShapePoints.length)]; positionsOriginal[i*3]=p.x+(Math.random()-0.5)*0.5; positionsOriginal[i*3+1]=p.y+(Math.random()-0.5)*0.5; positionsOriginal[i*3+2]=(Math.random()-0.5)*2.0; }
+            } else if (type === 'heart') {
+                for (let i = 0; i < particleCount; i++) { let t=Math.random()*Math.PI*2, x=16*Math.pow(Math.sin(t),3), y=13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t), z=(Math.random()-0.5)*5; positionsOriginal[i*3]=x*0.5; positionsOriginal[i*3+1]=y*0.5; positionsOriginal[i*3+2]=z; }
+            } else if (type === 'sphere') {
+                for (let i = 0; i < particleCount; i++) { const r=10*Math.cbrt(Math.random()), theta=Math.random()*2*Math.PI, phi=Math.acos(2*Math.random()-1); positionsOriginal[i*3]=r*Math.sin(phi)*Math.cos(theta); positionsOriginal[i*3+1]=r*Math.sin(phi)*Math.sin(theta); positionsOriginal[i*3+2]=r*Math.cos(phi); }
+            } else if (type === 'saturn') {
+                 for (let i = 0; i < particleCount; i++) { const isRing=Math.random()>0.6; if(!isRing){ const r=6, theta=Math.random()*2*Math.PI, phi=Math.acos(2*Math.random()-1); positionsOriginal[i*3]=r*Math.sin(phi)*Math.cos(theta); positionsOriginal[i*3+1]=r*Math.sin(phi)*Math.sin(theta); positionsOriginal[i*3+2]=r*Math.cos(phi); } else { const r=8+Math.random()*6, theta=Math.random()*2*Math.PI, x=r*Math.cos(theta), y=(Math.random()-0.5)*0.5, z=r*Math.sin(theta); positionsOriginal[i*3]=x; positionsOriginal[i*3+1]=y; positionsOriginal[i*3+2]=z; } }
+            }
+        }
+
+        function createGUI() {
+            const gui = new GUI({ title: '控制面板', width: 300 });
+            const folderText = gui.addFolder('✨ 手势文字 (支持中文)');
+            folderText.add(params, 'text1').name('☝️ 食指内容');
+            folderText.add(params, 'text2').name('✌️ 剪刀手内容');
+            folderText.add(params, 'text3').name('👌 三指内容');
+            folderText.open();
+            const folderShape = gui.addFolder('💠 默认图形');
+            folderShape.add(params, 'shape', ['heart', 'sphere', 'saturn', 'custom']).name('形状').onChange((val) => { if(currentMode === 'shape') createParticles(); });
+            folderShape.addColor(params, 'color').name('颜色').onChange((val) => { material.color.set(val); });
+            folderShape.add(params, 'pointSize', 0.01, 0.5).name('粒子大小').onChange((val) => { material.size = val; });
+            const folderBg = gui.addFolder('🖼️ 背景设置');
+            folderBg.add(params, 'uploadBgImg').name('📂 上传图片');
+            folderBg.add(params, 'uploadBgVideo').name('🎥 上传视频');
+            folderBg.add(params, 'bgDimming', 0, 0.95).name('背景压暗').onChange((val) => { bgOverlay.style.opacity = val; });
+            folderBg.add(params, 'resetBg').name('❌ 重置背景');
+            const folderAudio = gui.addFolder('🎵 音乐与律动');
+            folderAudio.add(params, 'enableMusic').name('开启音乐').onChange((val) => { if(val) { if(sound.buffer) sound.play(); } else { if(sound.isPlaying) sound.pause(); } });
+            folderAudio.add(params, 'volume', 0, 1).name('音量').onChange((val) => { sound.setVolume(val); });
+            folderAudio.add(params, 'beatStrength', 0, 5).name('律动强度');
+            folderAudio.add(params, 'uploadMusic').name('📂 上传MP3');
+        }
+
+        function onWindowResize() { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }
+        function lerp(s, e, a) { return (1 - a) * s + a * e; }
+
+        // --- 核心修改：动画循环逻辑区分 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            const positions = geometry.attributes.position.array;
+            
+            // 计算音频律动因子 (Beat Scale)
+            let beatScale = 1.0;
+            if (params.enableMusic && sound.isPlaying && analyser) {
+                const freq = analyser.getAverageFrequency(); 
+                beatScale = 1.0 + (freq / 255.0) * (params.beatStrength * 0.2);
+            }
+
+            // 目标变换变量
+            let finalRotX = 0;
+            let finalRotY = 0;
+            let finalBaseScale = 1.0;
+
+            // --- 逻辑分支 ---
+            if (currentMode === 'text') {
+                // 【文字模式】：
+                // 1. 强制居中 (不随手势旋转)
+                finalRotX = 0;
+                finalRotY = 0;
+                // 2. 锁定大小 (不随手势缩放)，但保留音乐律动
+                finalBaseScale = 1.0; 
+                
+            } else {
+                // 【图形模式 (Shape Mode)】：
+                // 跟随手势 (如果有手)
+                if (handOpenness !== -1) {
+                    finalRotX = targetRotX;
+                    finalRotY = targetRotY;
+                    finalBaseScale = targetScale;
+                } else {
+                    // 没手时的待机状态
+                    finalRotX = 0;
+                    finalRotY = 0;
+                    finalBaseScale = 1.0;
+                }
+            }
+
+            // 应用变换 (Lerp平滑)
+            particles.rotation.y = lerp(particles.rotation.y, finalRotY, params.followSpeed);
+            particles.rotation.x = lerp(particles.rotation.x, finalRotX, params.followSpeed);
+            
+            // 最终缩放 = 基础缩放(手势/固定) * 音乐律动
+            let combinedScale = finalBaseScale * beatScale;
+            let newScale = lerp(particles.scale.x, combinedScale, params.followSpeed);
+            particles.scale.set(newScale, newScale, newScale);
+
+            // 粒子物理运动 (聚散)
+            let targetDispersion = (1 - handOpenness) * params.dispersionStrength; 
+            if (handOpenness === -1) targetDispersion = 0; 
+            if (currentMode === 'text') targetDispersion = 0; // 文字模式下强制聚合，不许炸开
+
+            for (let i = 0; i < particleCount; i++) {
+                const ix=i*3, iy=i*3+1, iz=i*3+2;
+                const tx=positionsOriginal[ix], ty=positionsOriginal[iy], tz=positionsOriginal[iz];
+                let px=positions[ix], py=positions[iy], pz=positions[iz];
+                
+                if (targetDispersion > 0.5) { 
+                    velocities[ix]+=(Math.random()-0.5)*targetDispersion*0.1; 
+                    velocities[iy]+=(Math.random()-0.5)*targetDispersion*0.1; 
+                    velocities[iz]+=(Math.random()-0.5)*targetDispersion*0.1; 
+                } else { 
+                    velocities[ix]*=0.9; velocities[iy]*=0.9; velocities[iz]*=0.9; 
+                    px+=(tx-px)*params.returnSpeed; 
+                    py+=(ty-py)*params.returnSpeed; 
+                    pz+=(tz-pz)*params.returnSpeed; 
+                }
+                px+=velocities[ix]; py+=velocities[iy]; pz+=velocities[iz]; 
+                positions[ix]=px; positions[iy]=py; positions[iz]=pz;
+            }
+            geometry.attributes.position.needsUpdate = true; renderer.render(scene, camera);
+        }
+        initThree();
+
+        function loadScript(url) { return new Promise((r, j) => { const s = document.createElement('script'); s.src = url; s.onload = r; s.onerror = j; s.crossOrigin = "anonymous"; document.body.appendChild(s); }); }
+        async function initMediaPipe() {
+            await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js'); await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js');
+            const videoElement = document.getElementById('input-video');
+            const hands = new window.Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+            hands.onResults(onResults);
+            const cameraUtils = new window.Camera(videoElement, { onFrame: async () => { await hands.send({image: videoElement}); }, width: 320, height: 240 });
+            cameraUtils.start().then(() => { document.getElementById('loading').style.display = 'none'; });
+        }
+
+        function onResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                const wrist = landmarks[0];
+                
+                // 1. 基础手势数据
+                const indexTip = landmarks[8], middleTip = landmarks[12], pinkyTip = landmarks[20];
+                const getDist = (p1, p2) => Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+                const avgDist = (getDist(wrist, indexTip) + getDist(wrist, pinkyTip) + getDist(wrist, middleTip)) / 3;
+                let openness = (avgDist - 0.15) / (0.4 - 0.15); handOpenness = Math.max(0, Math.min(1, openness)); 
+
+                // 2. 旋转缩放 (仅在 shape 模式下生效，但数据照常计算)
+                const handCenterX = landmarks[9].x, handCenterY = landmarks[9].y;
+                targetRotY = (handCenterX - 0.5) * 5; targetRotX = (handCenterY - 0.5) * 5; 
+                targetScale = Math.max(0.3, Math.min(3.5, 1.0 + (avgDist - 0.3) * 6.0));
+
+                // 3. 手指计数
+                const isFingerExtended = (tipId, pipId) => getDist(wrist, landmarks[tipId]) > getDist(wrist, landmarks[pipId]) * 1.2;
+                let extendedCount = 0;
+                if(isFingerExtended(8, 6)) extendedCount++; 
+                if(isFingerExtended(12, 10)) extendedCount++; 
+                if(isFingerExtended(16, 14)) extendedCount++; 
+                if(isFingerExtended(20, 18)) extendedCount++; 
+
+                // 4. 触发文字逻辑
+                if (extendedCount === 1) { 
+                    morphToText(params.text1); clearTimeout(gestureTimer); gestureTimer = setTimeout(revertToShape, 2000); 
+                } else if (extendedCount === 2) { 
+                    morphToText(params.text2); clearTimeout(gestureTimer); gestureTimer = setTimeout(revertToShape, 2000); 
+                } else if (extendedCount === 3) { 
+                    morphToText(params.text3); clearTimeout(gestureTimer); gestureTimer = setTimeout(revertToShape, 2000); 
+                } else {
+                    // 如果手势不是1/2/3，但也没有完全移开，我们保持当前状态（等待定时器归位）
+                }
+            } else {
+                handOpenness = -1; targetRotX = 0; targetRotY = 0; targetScale = 1;
+                revertToShape(); // 手移开，立即变回图形
+            }
+        }
+        initMediaPipe();
+    </script>
+</body>
+</html>
